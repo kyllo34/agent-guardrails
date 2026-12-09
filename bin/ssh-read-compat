@@ -1,0 +1,62 @@
+#!/usr/bin/env perl
+# ssh-read-compat — route naive `ssh <host> "<single read-only command>"`
+# calls into the readonly-ssh wrapper instead of the real ssh.
+#
+# Models that emit conventional ssh syntax get one read-only command and a
+# routing; everything else fails closed with an instruction ("split compound
+# reads into separate calls"), which teaches the correct form instead of
+# prompting for it. This keeps the raw ssh path denied while keeping the
+# model's failure mode cheap and educational.
+#
+# Environment:
+#   AGENT_SSH_HOSTS    whitespace-separated managed host aliases (deny all if unset)
+#   AGENT_GUARDRAILS_BIN  directory containing readonly-ssh (defaults to this
+#                         script's own directory)
+use strict;
+use warnings;
+use File::Basename qw(dirname);
+use Text::ParseWords qw(shellwords);
+
+sub fail {
+  print STDERR "ssh compatibility shim: @_\n";
+  exit 2;
+}
+
+my $hosts_env = $ENV{AGENT_SSH_HOSTS} // '';
+$hosts_env =~ /\S/ or fail("AGENT_SSH_HOSTS is not set; refusing all hosts");
+my %allowed = map { $_ => 1 } split /\s+/, $hosts_env;
+
+@ARGV >= 2 or fail("usage: ssh <host> <single-read-only-command>");
+
+my $host = shift @ARGV;
+$allowed{$host} or fail("host is not allowlisted: $host");
+
+my @command;
+if (@ARGV == 1) {
+  my $remote = $ARGV[0];
+  $remote !~ /[\r\n\0]/ or fail("newlines are not allowed");
+  @command = eval { shellwords($remote) };
+  fail("could not parse the remote command") if $@;
+} else {
+  @command = @ARGV;
+}
+
+@command = grep {
+  $_ ne '2>/dev/null' && $_ ne '>/dev/null'
+} @command;
+
+@command or fail("a remote command is required");
+
+for my $arg (@command) {
+  my $compound = index($arg, '&&') >= 0 || index($arg, '||') >= 0;
+  for my $char (';', '|', '<', '>', '`', '$', '\\') {
+    $compound = 1 if index($arg, $char) >= 0;
+  }
+  !$compound
+    or fail("only one read-only command is accepted; split compound reads into separate calls");
+}
+
+my $dir = dirname(__FILE__);
+my $bin = ($ENV{AGENT_GUARDRAILS_BIN} // $dir) . '/readonly-ssh';
+exec($bin, $host, @command)
+  or fail("could not execute readonly-ssh: $!");

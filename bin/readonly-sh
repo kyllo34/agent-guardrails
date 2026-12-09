@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# readonly-sh — prompt-free pipelines of LOCAL read-only commands.
+#
+# Usage:   readonly-sh '<command>'      (args are joined with a single space)
+#           readonly-sh --selftest
+#
+# What it does
+#   Splits <command> into segments on  ;  &&  ||  |  (quote-aware), then
+#   validates every segment's head against a fixed read-only allowlist
+#   (plus per-head flag gates for the few heads that can act), and runs the
+#   EXACT validated string via bash -c. Default: DENY.
+#
+# Whole-string gates (checked before splitting — they can hide inside
+# quotes, so they are screened on the raw string):
+#   * no $( ... )            command substitution
+#   * no backtick            command substitution
+#   * no newline
+#   * no input redirect  <
+#   * output redirect  >    only to /dev/null; dup-redirects (2>&1) allowed;
+#                            any other target is denied (a bare 2>file too)
+#   * no bare &              background execution (&& and 2>&1 are handled)
+#
+# Per-head gates (segment level):
+#   find:   no -delete/-exec/-execdir/-ok/-okdir/-fprint*/-fls
+#   sed:    must be read-only -n form (any -i is denied)
+#   mount:  flags only (a bare `mount` lists; `mount X Y` is denied)
+#   env:    flags only (a bare `env` lists; `env X=y cmd` would execute)
+#   command: -v only
+#   git:    status/diff/log/show/branch/ls-files subcommands only (-C <path> is
+#           skipped as flag+value; any other value-taking flag is DENIED,
+#           e.g. -c core.fsmonitor=<script> would execute it)
+#   journalctl: no --rotate/--flush/--sync/--vacuum-*
+#   systemctl: status/show/is-*/list-* only
+#   docker: read-only subcommand pairs only (ps, logs, compose config/ps/
+#           logs/..., container/image/volume/network inspect+ls, system df)
+#   rg:     no --pre (it executes a command)
+#
+# Config: exactly ONE line in the harness permission config (e.g. OpenCode
+# permission.bash):
+#   "/absolute/path/to/bin/readonly-sh *": "allow"
+# (a simple-command match: one executable + args; the validated string is
+#  carried in the argument, so no shell metacharacter ever reaches the
+#  harness-level matcher as a separator)
+#
+# Trust note: this script IS the security gate. Review the whole file
+# before enabling it; the allowlist below is deliberately conservative and
+# default-deny. It never needs to run as another user (it runs as whoever
+# runs the agent harness).
+
+set -u
+PROG=readonly-sh
+die() { printf '%s: DENIED: %s\n' "$PROG" "$1" >&2; exit 1; }
+
+# ------------------------------------------------------------------ selftest
+if [ "${1:-}" = "--selftest" ]; then
+  SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$PROG"
+  pass=0; fail=0
+  t() { # t <expected-rc:0|1> <command>
+    local expect="$1" cmd="$2" rc=0
+    bash "$SELF" "$cmd" >/dev/null 2>&1 || rc=$?
+    if   [ "$expect" = "0" ] && [ "$rc" -eq 0 ]; then pass=$((pass+1))
+    elif [ "$expect" = "1" ] && [ "$rc" -ne 0 ]; then pass=$((pass+1))
+    else fail=$((fail+1)); printf 'FAIL (rc=%s, want %s): %s\n' "$rc" "$expect" "$cmd"; fi
+  }
+  t 0 'du -x -d1 /tmp | sort -n | tail -5'
+  t 0 'ls -la /tmp | head -5'
+  t 0 'grep -E "a|b" /etc/hosts | wc -l'
+  t 0 'ls /tmp; echo ---; ls /var/tmp'
+  t 0 'cat /etc/hosts 2>/dev/null | head'
+  t 0 'git log --oneline -3'
+  t 0 'docker ps --format table'
+  t 0 'docker compose -p x ps'
+  t 0 'sed -n p /etc/hostname'
+  t 0 'jq -n "1+1"'
+  t 1 'jq -n "1+1" > /tmp/readonly-sh-selftest'
+  t 0 'journalctl -u x -n 5 | tail -3'
+  t 1 'ls /tmp; rm -rf /'
+  t 1 'cat /etc/hosts > /tmp/x'
+  t 1 'cat /etc/hosts >> /tmp/x'
+  t 1 'echo $(id)'
+  t 1 'ls /tmp && `id`'
+  t 1 'find /tmp -name x -delete'
+  t 1 'find /tmp -name x -exec ls {} \;'
+  t 1 'ls /tmp | sudo rm x'
+  t 1 'sed -i s/a/b/ /etc/hostname'
+  t 1 'sed -n "1e id" /etc/passwd'
+  t 1 "sed -n 'w /tmp/x' /etc/hostname"
+  t 1 'journalctl --vacuum-size=1G'
+  t 1 'curl http://example.com'
+  t 1 'mount tmpfs /mnt/x'
+  t 1 'env FOO=bar id'
+  t 1 'git push origin main'
+  t 0 'git -C . status'
+  t 1 'git -C . commit -m x'
+  t 1 'docker compose up'
+  t 0 'od -c -N4 /etc/hostname'
+  t 1 'od -c /etc/hosts > /tmp/x'
+  t 1 'echo a > b; ls'
+  printf 'selftest: %d passed, %d failed\n' "$pass" "$fail"
+  [ "$fail" -eq 0 ]
+  exit
+fi
+
+[ "$#" -ge 1 ] || die "no command given"
+cmd="$*"
+
+# ------------------------------------------------------- whole-string gates
+# (backtick and '<' never appear literally in case patterns below: both are
+#  parser footguns — backtick starts command-substitution, '<' the
+#  process-substitution scan — so they are built via variables)
+nl=$'\n'
+bt=$'\x60'
+lt=$'<'
+case "$cmd" in
+  *'$('*|*"$bt"*) die "command substitution / backtick not allowed" ;;
+  *"$nl"*)         die "newline not allowed" ;;
+  *"$lt"*)         die "input redirect not allowed" ;;
+esac
+
+# redirect audit: every '>' must target /dev/null or be a dup (N>&M)
+i=0; n=${#cmd}
+while [ "$i" -lt "$n" ]; do
+  c="${cmd:i:1}"
+  if [ "$c" = ">" ]; then
+    j=$((i+1)); tok=""
+    while [ "$j" -lt "$n" ]; do
+      cj="${cmd:j:1}"
+      case "$cj" in ' '|';'|'|'|'&') break ;; esac
+      tok+="$cj"; j=$((j+1))
+    done
+    case "$tok" in
+      '&0'|'&1'|'&2'|'/dev/null') : ;;
+      *) die "redirect target not allowed: >$tok" ;;
+    esac
+    i=$j; continue
+  fi
+  i=$((i+1))
+done
+
+# --------------------------------------------------- quote-aware split into
+# segments on ; && || | (a | inside quotes is content, not a separator)
+segments=()
+cur=""; in_s=0; in_d=0; prev=" "
+i=0; n=${#cmd}
+while [ "$i" -lt "$n" ]; do
+  c="${cmd:i:1}"
+  if [ "$in_s" -eq 1 ]; then
+    cur+="$c"; [ "$c" = "'" ] && in_s=0
+  elif [ "$in_d" -eq 1 ]; then
+    cur+="$c"; [ "$c" = '"' ] && in_d=0
+  else
+    case "$c" in
+      "'") cur+="'"; in_s=1 ;;
+      '"') cur+='"'; in_d=1 ;;
+      ';') segments+=("$cur"); cur=""; prev=" " ;;
+      '|') segments+=("$cur"); cur=""; prev=" " ;;
+      '&')
+        if [ "$i" -lt "$((n-1))" ] && [ "${cmd:i+1:1}" = "&" ]; then
+          i=$((i+1))
+          segments+=("$cur"); cur=""; prev=" "
+        elif [ "$prev" = ">" ]; then
+          cur+="&"            # dup-redirect (2>&1): part of the segment
+        else
+          die "bare & (background) not allowed"
+        fi ;;
+      *) cur+="$c" ;;
+    esac
+  fi
+  prev="$c"; i=$((i+1))
+done
+segments+=("$cur")
+
+# --------------------------------------------------------------- head check
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+check_segment() {
+  local seg; seg="$(trim "$1")"
+  [ -n "$seg" ] || return 0
+  local head="${seg%%[[:space:]]*}"
+  [ -n "$head" ] || return 0
+  case "$head" in
+    *=*) die "env-assignment prefix not allowed: $seg" ;;
+  esac
+  local base="${head##*/}" rest="${seg#"$head"}"
+
+  case "$base" in
+    # simple read-only heads: any flags/args
+    ls|cat|head|tail|grep|du|df|wc|sort|uniq|cut|tr|rev|nl|seq|basename|dirname|readlink|realpath|stat|file|od|sha256sum|md5sum|which|diff|cmp|strings|tree|pwd|date|hostname|whoami|id|uptime|free|ps|pgrep|ss|netstat|lsblk|lscpu|lsof|echo|rg|jq|readonly-http-get|readonly-ssh|readonly-docker-exec)
+      if [ "$base" = "rg" ]; then
+        case "$seg" in
+          *--pre*|*'--pre'*) die "rg --pre executes a command" ;;
+        esac
+      fi ;;
+    find)
+      case " $rest " in
+        *" -delete "*|*" -exec "*|*" -execdir "*|*" -ok "*|*" -okdir "*|*" -fprint"*|*" -fls "*)
+          die "find with a mutating action" ;;
+      esac ;;
+    sed)
+      local has_n=0 tok
+      for tok in $rest; do
+        case "$tok" in
+          -*) case "$tok" in
+                *i*) die "sed -i (in-place write)" ;;
+                *n*) has_n=1 ;;
+              esac ;;
+          *) break ;;
+        esac
+      done
+      [ "$has_n" -eq 1 ] || die "sed requires the read-only -n form"
+      # GNU sed's e/w commands EXECUTE or WRITE from within the program
+      # (sed -n '1e id' runs id; 'w /f' writes a file). Refuse programs where
+      # an address is directly followed by e/w, or where e/w starts a command
+      # — coarse but fail-closed; /.../p and s///p forms are unaffected.
+      local stripped
+      stripped=$(printf '%s' "$rest" | tr -d "\"'\\")
+      case "$stripped" in
+        *[0-9][EeWw][[:space:]]*|*[0-9][EeWw]|*/[EeWw][[:space:]]*|*/[EeWw]|*[[:space:]][EeWw][[:space:]]*|*[[:space:]][EeWw])
+          die "sed program contains an e/w command (executes or writes): $seg" ;;
+      esac ;;
+    mount)
+      for tok in $rest; do case "$tok" in -*) : ;; *) die "mount with a non-flag argument" ;; esac; done ;;
+    env)
+      for tok in $rest; do case "$tok" in -*) : ;; *) die "env with a command (it would execute it)" ;; esac; done ;;
+    command)
+      case " $rest " in *" -v "*|*" -v") : ;; *) die "command: only -v" ;; esac ;;
+    git)
+      local -a gargs=($rest) a i2
+      i2=0
+      while [ "$i2" -lt "${#gargs[@]}" ]; do
+        a="${gargs[i2]}"
+        case "$a" in
+          -C) i2=$((i2+2)) ;;   # -C <path>: drop the flag AND its value
+          -*) i2=$((i2+1)) ;;
+          *) break ;;            # first non-flag token = the subcommand
+        esac
+      done
+      case "${gargs[i2]:-}" in
+        status|diff|log|show|branch|ls-files) : ;;
+        *) die "git: only status/diff/log/show/branch/ls-files" ;;
+      esac ;;
+    journalctl)
+      case " $rest " in
+        *--rotate*|*--flush*|*--sync*|*--vacuum-*) die "journalctl: mutating flag" ;;
+      esac ;;
+    systemctl)
+      local sub="" tok
+      for tok in $rest; do case "$tok" in -*) : ;; *) sub="$tok"; break ;; esac; done
+      case "$sub" in
+        status|show|is-active|is-enabled|is-failed|list-units|list-sockets|list-timers|list-dependencies|list-jobs) : ;;
+        *) die "systemctl: read-only subcommands only" ;;
+      esac ;;
+    docker)
+      local toks=() a i2 d1 d2
+      local -a args=($rest)
+      i2=0
+      while [ "$i2" -lt "${#args[@]}" ]; do
+        a="${args[i2]}"
+        case "$a" in
+          -p|--project-name) i2=$((i2+2)) ;;   # drop the flag AND its value
+          -*) i2=$((i2+1)) ;;
+          *) toks+=("$a"); i2=$((i2+1)) ;;
+        esac
+      done
+      d1="${toks[0]:-}"; d2="${toks[1]:-}"
+      case "$d1:$d2" in
+        ps:*|images:*|logs:*|info:*|version:*) : ;;
+        compose:config|compose:ps|compose:logs|compose:images|compose:ls|compose:top) : ;;
+        container:ls|container:inspect|container:logs|container:top|container:port) : ;;
+        image:ls|image:inspect|image:history) : ;;
+        volume:ls|volume:inspect|network:ls|network:inspect|system:df|system:info) : ;;
+        *) die "docker: only read-only subcommands (ps/logs/info/compose+config|ps|logs/container|image|volume|network|system ...)" ;;
+      esac ;;
+    *) die "head not on the read-only allowlist: $base" ;;
+  esac
+  return 0
+}
+
+for s in "${segments[@]}"; do
+  check_segment "$s"
+done
+
+# every gate passed: run the EXACT validated string
+exec bash -c "$cmd"

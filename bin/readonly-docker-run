@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# readonly-docker-run: run a one-shot, fully sandboxed container for READ-ONLY
+# inspection, prompt-free. Companion to readonly-docker-exec / readonly-sqlite.
+#
+# Usage:
+#   readonly-docker-run <image> [ -v <hostPath>:<ctrPath> ]... -- <command> [args...]
+#
+#   Example:
+#     readonly-docker-run python:3-alpine \
+#       -v /srv/data/sqlite:/db:ro \
+#       -- python3 -c 'import sqlite3; ...'
+#
+# Hardening applied unconditionally (the caller cannot override it):
+#   --rm --pull=never --read-only --network=none --cap-drop=ALL --cap-add=DAC_OVERRIDE \
+#   --security-opt=no-new-privileges:true  --tmpfs /tmp
+#   (DAC_OVERRIDE is re-added so uid 0 can read 0600 service-owned files under
+#    the whitelisted mounts, matching plain `docker run`; every other cap stays
+#    dropped.)
+#   - every -v mount is forced read-only (:ro); the host path must be under an
+#     allowed prefix (READONLY_DOCKER_RUN_PREFIXES env var, colon-separated;
+#     unset => every mount is denied).
+#   - no env passthrough, no devices, no privileged/cap-add, no user override,
+#     no network.
+#
+# This makes read-only one-shots prompt-free: ffprobe a media file, SELECT from
+# a local database, compute on local data. It deliberately does NOT cover real
+# writes (file tag writes) or networked service calls — those keep going
+# through a plain, approval-gated `docker run`.
+set -euo pipefail
+
+die() { echo "readonly-docker-run: $*" >&2; exit 2; }
+
+# Allowed host-path prefixes for RO mounts (colon-separated). Empty => deny.
+ALLOWED_PREFIXES="${READONLY_DOCKER_RUN_PREFIXES:-}"
+
+[ "$#" -ge 2 ] || die "usage: readonly-docker-run <image> [-v host:ctr]... -- <command> [args...]"
+
+image="$1"; shift
+case "$image" in
+  "" | *[!A-Za-z0-9_./:@-]*) die "invalid image name: $image" ;;
+esac
+
+mounts=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -v | --volume)
+      [ "$#" -ge 2 ] || die "missing value after $1"
+      spec="$2"; shift 2
+      host="${spec%%:*}"
+      [ "$host" != "$spec" ] || die "mount must be host:container (got: $spec)"
+      [ -n "$host" ] || die "empty host path in: $spec"
+      case "$host" in
+        /*) : ;;
+        *) die "host path must be absolute: $host" ;;
+      esac
+      matched=0
+      IFS=':' read -ra _pfx <<< "$ALLOWED_PREFIXES"
+      for p in "${_pfx[@]}"; do
+        [ -n "$p" ] || continue
+        if [ "$host" = "$p" ] || [ "${host#"$p"/}" != "$host" ]; then matched=1; break; fi
+      done
+      [ "$matched" = 1 ] || die "host path not under an allowed prefix (${ALLOWED_PREFIXES:-<none configured>}): $host"
+      case "$spec" in
+        *:ro) mounts+=(-v "$spec") ;;
+        *)    mounts+=(-v "${spec}:ro") ;;
+      esac
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      die "unexpected option before --: $1 (only -v host:ctr is supported)"
+      ;;
+  esac
+done
+
+[ "$#" -ge 1 ] || die "missing command after --"
+
+exec docker run \
+  --rm --pull=never --read-only --network=none \
+  --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges:true \
+  --tmpfs /tmp \
+  ${mounts[@]+"${mounts[@]}"} \
+  "$image" "$@"

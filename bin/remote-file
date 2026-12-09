@@ -1,0 +1,531 @@
+#!/usr/bin/perl
+# remote-file — staged remote editor: open (copy locally) -> edit -> diff
+# (the human review artifact) -> apply (atomic replace with checksum
+# re-verification and a host-side backup). apply() refuses any working state
+# it has not printed a diff for, so "I reviewed it" is provable, not claimed.
+#
+# usage:
+#   remote-file open <host> /absolute/remote/path
+#   remote-file diff <edit-id>
+#   remote-file apply <edit-id> /absolute/remote/path <base-sha-or-MISSING> <working-sha>
+#   remote-file discard <edit-id>
+#   remote-file list
+#
+# Environment:
+#   AGENT_SSH_HOSTS         whitespace-separated managed host aliases
+#                           (unset/empty => every host is denied)
+#   AGENT_SSH_CONFIG        optional -F ssh_config path
+#   REMOTE_FILE_STATE_ROOT  optional local state directory
+#                           (default: ~/.local/state/agent-guardrails-remote-file)
+use strict;
+use warnings;
+
+use Cwd qw(abs_path);
+use Digest::SHA qw(sha256_hex);
+use File::Basename qw(dirname);
+use File::Path qw(make_path remove_tree);
+use IPC::Open3 qw(open3);
+use JSON::PP;
+use POSIX qw(strftime);
+use Symbol qw(gensym);
+
+my @SSH = ('/usr/bin/ssh');
+if (my $cfg = $ENV{AGENT_SSH_CONFIG}) {
+    push @SSH, ('-F', $cfg);
+}
+push @SSH, ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15');
+
+my $STATE_ROOT = $ENV{REMOTE_FILE_STATE_ROOT}
+    // ($ENV{HOME} . '/.local/state/agent-guardrails-remote-file');
+my $MAX_BYTES  = 16 * 1024 * 1024;
+
+sub fail {
+    print STDERR "remote-file: @_\n";
+    exit 2;
+}
+
+sub usage {
+    fail(
+        "usage:\n" .
+        "  remote-file open <host> /absolute/remote/path\n" .
+        "  remote-file diff <edit-id>\n" .
+        "  remote-file apply <edit-id> /absolute/remote/path <base-sha-or-MISSING> <working-sha>\n" .
+        "  remote-file discard <edit-id>\n" .
+        "  remote-file list"
+    );
+}
+
+sub validate_host {
+    my ($host) = @_;
+    my $hosts = $ENV{AGENT_SSH_HOSTS} // '';
+    $hosts =~ /\S/ or fail("AGENT_SSH_HOSTS is not set; refusing all hosts");
+    my %allowed = map { $_ => 1 } split /\s+/, $hosts;
+    defined($host) && $allowed{$host}
+        or fail("host is not allowlisted: " . ($host // ''));
+}
+
+sub validate_remote_path {
+    my ($path) = @_;
+    defined($path) && $path =~ m{\A/} or fail('remote path must be absolute');
+    $path !~ /[\r\n\0]/ or fail('remote path contains a forbidden character');
+    $path ne '/' or fail('the filesystem root is not a file target');
+}
+
+sub validate_edit_id {
+    my ($edit_id) = @_;
+    defined($edit_id) && $edit_id =~ /\A[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{8}\z/
+        or fail('invalid edit id');
+}
+
+sub shell_quote {
+    my ($value) = @_;
+    $value =~ s/'/'"'"'/g;
+    return "'$value'";
+}
+
+sub remote_command {
+    return join(' ', map { shell_quote($_) } @_);
+}
+
+sub slurp {
+    my ($path) = @_;
+    open(my $fh, '<', $path) or fail("cannot read $path: $!");
+    binmode($fh);
+    local $/;
+    my $data = <$fh>;
+    close($fh) or fail("cannot close $path: $!");
+    return defined($data) ? $data : '';
+}
+
+sub write_private {
+    my ($path, $data) = @_;
+    open(my $fh, '>', $path) or fail("cannot write $path: $!");
+    binmode($fh);
+    print {$fh} $data or fail("cannot write $path: $!");
+    close($fh) or fail("cannot close $path: $!");
+    chmod(0600, $path) or fail("cannot chmod $path: $!");
+}
+
+sub run_process {
+    my ($stdin_data, @command) = @_;
+    my $stderr = gensym;
+    my $pid = open3(my $stdin, my $stdout, $stderr, @command);
+    binmode($stdin);
+    binmode($stdout);
+    binmode($stderr);
+
+    if (defined $stdin_data) {
+        print {$stdin} $stdin_data or fail("could not send process input: $!");
+    }
+    close($stdin);
+
+    local $/;
+    my $out = <$stdout>;
+    my $err = <$stderr>;
+    close($stdout);
+    close($stderr);
+    waitpid($pid, 0);
+    my $status = $? >> 8;
+    return ($status, defined($out) ? $out : '', defined($err) ? $err : '');
+}
+
+sub run_remote {
+    my ($host, $command, $stdin_data) = @_;
+    validate_host($host);
+    return run_process($stdin_data, @SSH, $host, $command);
+}
+
+sub require_remote_success {
+    my ($description, $status, $out, $err) = @_;
+    return $out if $status == 0;
+    $err =~ s/\s+\z//;
+    fail("$description failed (exit $status)" . ($err eq '' ? '' : ": $err"));
+}
+
+sub ensure_state_root {
+    my $state_parent = dirname($STATE_ROOT);
+    -l $state_parent and fail("refusing symlinked state parent: $state_parent");
+    -l $STATE_ROOT and fail("refusing symlinked state root: $STATE_ROOT");
+    make_path($STATE_ROOT, { mode => 0700 }) unless -d $STATE_ROOT;
+    -d $STATE_ROOT or fail("state root is not a directory: $STATE_ROOT");
+    chmod(0700, $STATE_ROOT) or fail("cannot chmod $STATE_ROOT: $!");
+}
+
+sub edit_dir {
+    my ($edit_id) = @_;
+    validate_edit_id($edit_id);
+    return "$STATE_ROOT/$edit_id";
+}
+
+sub metadata_path {
+    my ($edit_id) = @_;
+    return edit_dir($edit_id) . '/metadata.json';
+}
+
+sub load_metadata {
+    my ($edit_id) = @_;
+    my $path = metadata_path($edit_id);
+    -f $path && !-l $path or fail("edit does not exist: $edit_id");
+    my $metadata = eval { JSON::PP->new->decode(slurp($path)) };
+    $@ eq '' && ref($metadata) eq 'HASH' or fail("invalid metadata for edit $edit_id");
+    ($metadata->{edit_id} // '') eq $edit_id or fail('metadata edit id mismatch');
+    validate_host($metadata->{host});
+    validate_remote_path($metadata->{remote_path});
+    ($metadata->{version} // 0) == 1 or fail('unsupported metadata version');
+    ($metadata->{base_sha} // '') =~ /\A(?:MISSING|[0-9a-f]{64})\z/
+        or fail('invalid base checksum in metadata');
+    ($metadata->{original_mode} // '') =~ /\A[0-7]{3,4}\z/
+        or fail('invalid original mode in metadata');
+    return $metadata;
+}
+
+sub make_edit_id {
+    my $stamp = strftime('%Y%m%dT%H%M%SZ', gmtime());
+    my $random = sprintf('%08x', int(rand(0xffffffff)));
+    return "$stamp-$$-$random";
+}
+
+sub remote_status {
+    my ($host, $path) = @_;
+    my $parent = dirname($path);
+    my $script = <<'REMOTE_STATUS';
+path=$1
+parent=$2
+if [ -L "$path" ]; then
+    printf '%s\n' SYMLINK
+elif [ -e "$path" ]; then
+    if [ -f "$path" ]; then
+        if [ "$(uname -s)" = Darwin ]; then
+            /usr/bin/stat -f 'REGULAR %OLp %z %l' "$path"
+        else
+            stat -c 'REGULAR %04a %s %h' "$path"
+        fi
+    else
+        printf '%s\n' NOT_REGULAR
+    fi
+elif [ -d "$parent" ] && [ -w "$parent" ]; then
+    printf '%s\n' MISSING
+else
+    printf '%s\n' MISSING_PARENT_NOT_WRITABLE
+fi
+REMOTE_STATUS
+    my $command = remote_command('/bin/sh', '-c', $script, 'remote-file-status', $path, $parent);
+    my ($status, $out, $err) = run_remote($host, $command, undef);
+    $out = require_remote_success('remote status check', $status, $out, $err);
+    $out =~ s/\s+\z//;
+    return $out;
+}
+
+sub remote_sha {
+    my ($host, $path) = @_;
+    my $script = <<'REMOTE_SHA';
+if [ "$(uname -s)" = Darwin ]; then
+    /usr/bin/shasum -a 256 "$1" | awk '{print $1}'
+else
+    sha256sum "$1" | awk '{print $1}'
+fi
+REMOTE_SHA
+    my $command = remote_command('/bin/sh', '-c', $script, 'remote-file-sha', $path);
+    my ($status, $out, $err) = run_remote($host, $command, undef);
+    $out = require_remote_success('remote checksum', $status, $out, $err);
+    $out =~ s/\s+\z//;
+    $out =~ /\A[0-9a-f]{64}\z/ or fail('remote checksum returned invalid output');
+    return $out;
+}
+
+sub command_open {
+    @_ == 2 or usage();
+    my ($host, $path) = @_;
+    validate_host($host);
+    validate_remote_path($path);
+    ensure_state_root();
+
+    my $status_line = remote_status($host, $path);
+    my ($exists, $mode, $size, $links);
+    if ($status_line eq 'MISSING') {
+        ($exists, $mode, $size, $links) = (0, '0600', 0, 0);
+    } elsif ($status_line =~ /\AREGULAR ([0-7]{3,4}) ([0-9]+) ([0-9]+)\z/) {
+        ($exists, $mode, $size, $links) = (1, $1, $2, $3);
+        $links == 1 or fail("refusing a multiply-linked file ($links hard links); edit its canonical source instead");
+        $size <= $MAX_BYTES or fail("file is larger than the 16 MiB safety limit ($size bytes)");
+    } elsif ($status_line eq 'SYMLINK') {
+        fail('refusing a symlink target; resolve it and open the absolute real path');
+    } elsif ($status_line eq 'NOT_REGULAR') {
+        fail('target exists but is not a regular file');
+    } elsif ($status_line eq 'MISSING_PARENT_NOT_WRITABLE') {
+        fail('target does not exist and its parent directory is missing or not writable');
+    } else {
+        fail("unexpected remote status: $status_line");
+    }
+
+    my $content = '';
+    my $base_sha = 'MISSING';
+    if ($exists) {
+        my $before_sha = remote_sha($host, $path);
+        my $read_script = 'exec cat "$1"';
+        my $read_command = remote_command('/bin/sh', '-c', $read_script, 'remote-file-read', $path);
+        my ($read_status, $read_out, $read_err) = run_remote($host, $read_command, undef);
+        $content = require_remote_success('remote file read', $read_status, $read_out, $read_err);
+        my $after_sha = remote_sha($host, $path);
+        $before_sha eq $after_sha or fail('remote file changed while it was being opened; retry');
+        sha256_hex($content) eq $after_sha or fail('downloaded content checksum mismatch');
+        $base_sha = $after_sha;
+    }
+
+    my $edit_id = make_edit_id();
+    my $dir = edit_dir($edit_id);
+    make_path($dir, { mode => 0700 });
+    chmod(0700, $dir) or fail("cannot chmod $dir: $!");
+    write_private("$dir/original", $content);
+    write_private("$dir/working", $content);
+
+    my $metadata = {
+        version       => 1,
+        edit_id       => $edit_id,
+        host          => $host,
+        remote_path   => $path,
+        base_sha      => $base_sha,
+        original_mode => $mode,
+        existed       => $exists ? JSON::PP::true : JSON::PP::false,
+        applied       => JSON::PP::false,
+    };
+    write_private(metadata_path($edit_id), JSON::PP->new->canonical->pretty->encode($metadata));
+
+    print "EDIT_ID=$edit_id\n";
+    print "TARGET=$host:$path\n";
+    print "BASE_SHA=$base_sha\n";
+    print "WORKING_FILE=$dir/working\n";
+    print "Edit WORKING_FILE, then run: remote-file diff $edit_id\n";
+}
+
+sub command_diff {
+    @_ == 1 or usage();
+    my ($edit_id) = @_;
+    my $metadata = load_metadata($edit_id);
+    my $dir = edit_dir($edit_id);
+    my $original = "$dir/original";
+    my $working = "$dir/working";
+    -f $working && !-l $working or fail('working file is missing or not a regular file');
+    my $size = -s $working;
+    $size <= $MAX_BYTES or fail("working file is larger than the 16 MiB safety limit ($size bytes)");
+
+    my $original_data = slurp($original);
+    my $working_data = slurp($working);
+    my $working_sha = sha256_hex($working_data);
+    my $target = "$metadata->{host}:$metadata->{remote_path}";
+
+    print "TARGET=$target\n";
+    print "BASE_SHA=$metadata->{base_sha}\n";
+    print "WORKING_SHA=$working_sha\n";
+    if ($metadata->{base_sha} ne 'MISSING' && $working_sha eq $metadata->{base_sha}) {
+        print "NO_CHANGES\n";
+        return;
+    }
+    if (index($original_data, "\0") >= 0 || index($working_data, "\0") >= 0) {
+        print "Binary content: unified diff unavailable (sizes " . length($original_data) .
+              " -> " . length($working_data) . " bytes).\n";
+    } else {
+        my $status = system(
+            '/usr/bin/diff', '-u',
+            '--label', "$target (original)",
+            '--label', "$target (working)",
+            $original, $working,
+        );
+        my $exit = $status >> 8;
+        $exit == 0 || $exit == 1 or fail("diff failed (exit $exit)");
+    }
+
+    # Reviewed-state marker: apply() only accepts a working state whose exact
+    # hash a diff was printed for. The human review artifact is this command's
+    # output; the marker binds the apply to it (permission auto-allow safety).
+    write_private(
+        metadata_path($edit_id),
+        JSON::PP->new->canonical->pretty->encode(
+            { %$metadata, last_diff_working_sha => $working_sha, last_diff_at => time() },
+        ),
+    );
+
+    my $apply_path = abs_path($0) // $0;
+    print "Apply with:\n";
+    print join(' ',
+        shell_quote($apply_path),
+        'apply',
+        shell_quote($edit_id),
+        shell_quote($metadata->{remote_path}),
+        shell_quote($metadata->{base_sha}),
+        shell_quote($working_sha),
+    ), "\n";
+}
+
+sub command_apply {
+    @_ == 4 or usage();
+    my ($edit_id, $path_arg, $base_arg, $working_arg) = @_;
+    my $metadata = load_metadata($edit_id);
+    !$metadata->{applied} or fail('this edit has already been applied');
+    $path_arg eq $metadata->{remote_path} or fail('target path does not match the staged edit');
+    $base_arg eq $metadata->{base_sha} or fail('base checksum does not match the staged edit');
+    $working_arg =~ /\A[0-9a-f]{64}\z/ or fail('invalid working checksum');
+    ($metadata->{last_diff_working_sha} // '') eq $working_arg
+        or fail('no reviewed diff for this working state; run: remote-file diff '
+                . $edit_id . ' and show the printed diff, then apply it');
+    !($metadata->{base_sha} ne 'MISSING' && $working_arg eq $metadata->{base_sha})
+        or fail('working file is unchanged; nothing to apply');
+
+    my $dir = edit_dir($edit_id);
+    my $working = "$dir/working";
+    -f $working && !-l $working or fail('working file is missing or not a regular file');
+    my $working_data = slurp($working);
+    length($working_data) <= $MAX_BYTES or fail('working file is larger than the 16 MiB safety limit');
+    my $actual_working_sha = sha256_hex($working_data);
+    $actual_working_sha eq $working_arg or fail('working file changed after the reviewed diff; run diff again');
+
+    my $script = <<'REMOTE_APPLY';
+set -eu
+path=$1
+base_sha=$2
+working_sha=$3
+original_mode=$4
+edit_id=$5
+parent=$6
+name=${path##*/}
+
+remote_sha256() {
+    if [ "$(uname -s)" = Darwin ]; then
+        /usr/bin/shasum -a 256 "$1" | awk '{print $1}'
+    else
+        sha256sum "$1" | awk '{print $1}'
+    fi
+}
+
+check_base() {
+    if [ "$base_sha" = MISSING ]; then
+        [ ! -e "$path" ] && [ ! -L "$path" ] || {
+            printf '%s\n' 'CONFLICT: target now exists' >&2
+            exit 44
+        }
+    else
+        [ -f "$path" ] && [ ! -L "$path" ] || {
+            printf '%s\n' 'CONFLICT: target is missing, a symlink, or no longer regular' >&2
+            exit 44
+        }
+        current_sha=$(remote_sha256 "$path")
+        [ "$current_sha" = "$base_sha" ] || {
+            printf 'CONFLICT: expected %s but found %s\n' "$base_sha" "$current_sha" >&2
+            exit 44
+        }
+    fi
+}
+
+[ -d "$parent" ] && [ -w "$parent" ] || {
+    printf '%s\n' 'target parent directory is missing or not writable' >&2
+    exit 45
+}
+umask 077
+data_tmp=$(mktemp "$parent/.$name.agent-guardrails-data.XXXXXX")
+tmp=
+cleanup() {
+    [ -z "$data_tmp" ] || rm -f "$data_tmp"
+    [ -z "$tmp" ] || rm -f "$tmp"
+}
+trap cleanup EXIT HUP INT TERM
+cat > "$data_tmp"
+uploaded_sha=$(remote_sha256 "$data_tmp")
+[ "$uploaded_sha" = "$working_sha" ] || {
+    printf '%s\n' 'uploaded content checksum mismatch' >&2
+    exit 46
+}
+
+check_base
+tmp=$(mktemp "$parent/.$name.agent-guardrails.XXXXXX")
+if [ "$base_sha" != MISSING ]; then
+    cp -p "$path" "$tmp"
+fi
+cat "$data_tmp" > "$tmp"
+if [ "$base_sha" = MISSING ]; then
+    chmod 0600 "$tmp"
+else
+    chmod "$original_mode" "$tmp"
+fi
+final_sha=$(remote_sha256 "$tmp")
+[ "$final_sha" = "$working_sha" ] || {
+    printf '%s\n' 'uploaded content checksum mismatch' >&2
+    exit 46
+}
+
+check_base
+backup_root="$HOME/.local/state/agent-guardrails-remote-file/backups/$edit_id"
+mkdir -p "$backup_root"
+chmod 0700 "$HOME/.local/state/agent-guardrails-remote-file" \
+    "$HOME/.local/state/agent-guardrails-remote-file/backups" "$backup_root"
+if [ "$base_sha" != MISSING ]; then
+    cp -p "$path" "$backup_root/content"
+fi
+printf '%s\n' "$path" > "$backup_root/path"
+chmod 0600 "$backup_root/path"
+
+mv -f "$tmp" "$path"
+tmp=
+rm -f "$data_tmp"
+data_tmp=
+trap - EXIT HUP INT TERM
+printf 'APPLIED=%s\n' "$path"
+printf 'BACKUP=%s\n' "$backup_root"
+REMOTE_APPLY
+
+    my $parent = dirname($metadata->{remote_path});
+    my $command = remote_command(
+        '/bin/sh', '-c', $script, 'remote-file-apply',
+        $metadata->{remote_path}, $metadata->{base_sha}, $working_arg,
+        $metadata->{original_mode}, $edit_id, $parent,
+    );
+    my ($status, $out, $err) = run_remote($metadata->{host}, $command, $working_data);
+    $out = require_remote_success('remote apply', $status, $out, $err);
+
+    $metadata->{applied} = JSON::PP::true;
+    $metadata->{applied_sha} = $working_arg;
+    $metadata->{applied_at} = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
+    write_private(metadata_path($edit_id), JSON::PP->new->canonical->pretty->encode($metadata));
+    print $out;
+}
+
+sub command_discard {
+    @_ == 1 or usage();
+    my ($edit_id) = @_;
+    load_metadata($edit_id);
+    my $dir = edit_dir($edit_id);
+    remove_tree($dir, { safe => 1, error => \my $errors });
+    @$errors == 0 or fail("could not discard edit $edit_id");
+    print "DISCARDED=$edit_id\n";
+}
+
+sub command_list {
+    @_ == 0 or usage();
+    ensure_state_root();
+    opendir(my $dh, $STATE_ROOT) or fail("cannot list $STATE_ROOT: $!");
+    my @ids = sort grep { /\A[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{8}\z/ } readdir($dh);
+    closedir($dh);
+    for my $edit_id (@ids) {
+        my $metadata = load_metadata($edit_id);
+        print join(' ',
+            $edit_id,
+            $metadata->{applied} ? 'APPLIED' : 'STAGED',
+            "$metadata->{host}:$metadata->{remote_path}",
+        ), "\n";
+    }
+}
+
+@ARGV >= 1 or usage();
+my $subcommand = shift @ARGV;
+if ($subcommand eq 'open') {
+    command_open(@ARGV);
+} elsif ($subcommand eq 'diff') {
+    command_diff(@ARGV);
+} elsif ($subcommand eq 'apply') {
+    command_apply(@ARGV);
+} elsif ($subcommand eq 'discard') {
+    command_discard(@ARGV);
+} elsif ($subcommand eq 'list') {
+    command_list(@ARGV);
+} else {
+    usage();
+}

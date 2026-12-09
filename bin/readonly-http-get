@@ -1,0 +1,69 @@
+#!/bin/sh
+# readonly-http-get — plain GET requests to allowlisted private addresses only.
+#
+# Why this exists: raw curl to the LAN hits the approval prompt every time,
+# and a glob-style allow rule for curl cannot enforce GET-only (curl flags
+# turn any GET into a POST/PUT with a body or a write). This wrapper fixes
+# the flag set (no -d/-X/-H/-L), pins the scheme to http, and cannot follow
+# redirects, so one allow rule stays exactly as strong as "GET only".
+#
+# Environment:
+#   READONLY_HTTP_GET_ALLOWED  whitespace-separated allowed hosts or IPv4
+#                              prefixes (a prefix ends with '.').
+#                              Default: "127.0.0.1 localhost" (loopback only).
+set -eu
+
+die() {
+  echo "readonly-http-get: $*" >&2
+  exit 2
+}
+
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || die "usage: readonly-http-get <http-url> [max-time-seconds]"
+
+url="$1"
+timeout="${2:-5}"
+
+case "$timeout" in
+  ''|*[!0-9]*) die "max-time must be a plain integer" ;;
+esac
+[ "$timeout" -ge 1 ] || die "max-time must be at least 1 second"
+[ "$timeout" -le 10 ] || die "max-time must be at most 10 seconds"
+
+case "$url" in
+  *[[:space:]]*) die "url must not contain whitespace" ;;
+  http://*) ;;
+  *) die "url must use http (no other schemes, no flags — this wrapper is GET-only)" ;;
+esac
+
+rest="${url#http://}"
+hostport="${rest%%/*}"
+case "$hostport" in
+  *:*) ip="${hostport%%:*}" ;;
+  *) ip="$hostport" ;;
+esac
+
+allowed="${READONLY_HTTP_GET_ALLOWED:-127.0.0.1 localhost}"
+ok=0
+for a in $allowed; do
+  case "$a" in
+    *.) # IPv4 prefix: the target must be a valid four-octet address under it
+      case "$ip" in
+        "$a"*)
+          set -- $(printf '%s' "$ip" | tr '.' ' ')
+          [ "$#" -eq 4 ] || die "not a four-octet IPv4 address: $ip"
+          for o in "$@"; do
+            case "$o" in ''|*[!0-9]*) die "not a four-octet IPv4 address: $ip" ;; esac
+            [ "$o" -le 255 ] || die "octet out of range: $ip"
+          done
+          ok=1 ;;
+      esac ;;
+    *)
+      [ "$ip" = "$a" ] && ok=1 ;;
+  esac
+done
+[ "$ok" = 1 ] || die "host not in READONLY_HTTP_GET_ALLOWED: $ip"
+
+# The flag set is fixed here: -f (fail on HTTP errors, so 3xx is not
+# followed), -s, -S, --max-time. No -d/-X/-H/-L: this wrapper can only do a
+# plain GET to the validated address and cannot follow redirects.
+exec /usr/bin/curl -fsS --max-time "$timeout" "$url"

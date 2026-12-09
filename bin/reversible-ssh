@@ -1,0 +1,132 @@
+#!/bin/sh
+# reversible-ssh: state-changing-but-undoable git commands over SSH, no approval
+# prompt. The reversible tier covers only operations whose effects are recoverable
+# via reflog/reset/stash: add, commit, fetch, merge, pull, stash (no drop/clear),
+# branch (no -D/--force), switch, tag, and checkout -b/-B (new branch only).
+# Everything else — reset, clean, restore, rebase, checkout of a path/commit,
+# push, and any non-git command — must go through approval-ssh.
+#
+# Environment:
+#   AGENT_SSH_HOSTS    whitespace-separated managed host aliases (deny all if unset)
+#   AGENT_SSH_CONFIG   optional -F ssh_config path
+
+set -eu
+
+die() {
+  echo "reversible-ssh: $*" >&2
+  exit 2
+}
+
+[ "$#" -ge 2 ] || die "usage: reversible-ssh <host> git [-C dir] <write-subcommand> [args...]"
+
+host="$1"
+shift
+
+[ -n "${AGENT_SSH_HOSTS:-}" ] || die "AGENT_SSH_HOSTS is not set; refusing all hosts"
+ok=0
+for h in $AGENT_SSH_HOSTS; do
+  [ "$host" = "$h" ] && ok=1
+done
+[ "$ok" = 1 ] || die "host is not allowlisted: $host"
+
+case "$1" in
+  *[[:space:]]*)
+    die "pass the remote command and its arguments separately; do not quote the whole command"
+    ;;
+esac
+
+[ "$1" = git ] || die "only git commands are in the reversible tier: $1"
+
+for arg in "$@"; do
+  case "$arg" in
+    *';'*|*'&&'*|*'||'*|*'|'*|*'>'*|*'<'*|*'`'*|*'$'*|*'\'*|*'
+'*)
+      die "shell metacharacters are not allowed: $arg"
+      ;;
+  esac
+done
+
+for arg in "$@"; do
+  case "$arg" in
+    *.env*|*/.env*|*secret*|*secrets*|*id_ed25519*|*id_rsa*|*token*)
+      die "sensitive-looking paths or tokens are not allowed: $arg"
+      ;;
+  esac
+done
+
+git_c=""
+git_c_args=""
+if [ "${2:-}" = -C ]; then
+  git_c="${3:-}"
+  [ -n "$git_c" ] || die "git -C requires a directory argument"
+  case "$git_c" in
+    *[[:space:]]*) die "git -C directory must not contain whitespace" ;;
+  esac
+  [ -n "${4:-}" ] || die "git -C requires a subcommand after the directory"
+  git_c_args="-C $git_c"
+  shift 3
+  set -- git "$@"
+fi
+
+sub="${2:-}"
+
+case "$sub" in
+  add)
+    for arg in "$@"; do
+      case "$arg" in
+        -p|--patch) die "interactive git add -p is not in the reversible tier" ;;
+      esac
+    done
+    ;;
+  commit|fetch|merge|pull|switch|tag)
+    ;;
+  branch)
+    for arg in "$@"; do
+      case "$arg" in
+        -D|--force) die "git branch delete/force is not in the reversible tier (use -d for a safe delete)" ;;
+      esac
+    done
+    ;;
+  stash)
+    for arg in "$@"; do
+      case "$arg" in
+        drop|clear) die "git stash $arg discards work and is not in the reversible tier" ;;
+      esac
+    done
+    ;;
+  checkout)
+    has_new_branch=0
+    nonflags=0
+    for arg in "$@"; do
+      case "$arg" in
+        git) ;;
+        -b|-B) has_new_branch=1 ;;
+        --track|--no-track) ;;
+        --) die "pathspec separator is not allowed in git checkout" ;;
+        --*) die "git checkout flag not in the reversible tier: $arg" ;;
+        -*) die "git checkout flag not in the reversible tier: $arg" ;;
+        *) nonflags=$((nonflags + 1)) ;;
+      esac
+    done
+    [ "$has_new_branch" = 1 ] || die "git checkout is only allowed with -b/-B (creating a new branch)"
+    [ "$nonflags" -le 2 ] || die "at most two non-flag arguments allowed for git checkout (branch name, start point)"
+    ;;
+  *)
+    die "git ${sub:-<none>} is not in the reversible tier; use approval-ssh (reset/clean/restore/rebase/push/checkout-of-path all need approval)"
+    ;;
+esac
+
+git_subcommand="${2:-}"
+shift 2
+
+if [ -n "$git_c" ]; then
+  set -- git ${git_c_args} "$git_subcommand" "$@"
+else
+  set -- git "$git_subcommand" "$@"
+fi
+
+if [ -n "${AGENT_SSH_CONFIG:-}" ]; then
+  exec /usr/bin/ssh -F "$AGENT_SSH_CONFIG" -o BatchMode=yes "$host" "$@"
+else
+  exec /usr/bin/ssh -o BatchMode=yes "$host" "$@"
+fi

@@ -1,0 +1,37 @@
+#!/bin/sh
+# approval-ssh — the approval-gated SSH tier.
+#
+# A plain ssh shim with NO prompt logic of its own: the human approval gate
+# comes from the agent harness, which matches this wrapper's invocation and
+# prompts (and denies by default). The wrapper's job is only to refuse
+# anything that isn't a call to a managed host with an ssh config, so a
+# mis-typed or injected target never reaches the network.
+#
+# Environment:
+#   AGENT_SSH_HOSTS           whitespace-separated managed host aliases
+#                             (unset/empty => every host is denied)
+#   AGENT_SSH_CONFIG          optional -F ssh_config path
+set -eu
+
+die() {
+  echo "approval-ssh: $*" >&2
+  exit 2
+}
+
+[ "$#" -ge 2 ] || die "usage: approval-ssh <host> <command> [arg ...]"
+
+host="$1"
+shift
+
+[ -n "${AGENT_SSH_HOSTS:-}" ] || die "AGENT_SSH_HOSTS is not set; refusing all hosts"
+ok=0
+for h in $AGENT_SSH_HOSTS; do
+  [ "$host" = "$h" ] && ok=1
+done
+[ "$ok" = 1 ] || die "host is not allowlisted: $host"
+
+if [ -n "${AGENT_SSH_CONFIG:-}" ]; then
+  exec /usr/bin/ssh -F "$AGENT_SSH_CONFIG" -o BatchMode=yes "$host" "$@"
+else
+  exec /usr/bin/ssh -o BatchMode=yes "$host" "$@"
+fi

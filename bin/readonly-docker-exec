@@ -1,0 +1,96 @@
+#!/bin/sh
+# readonly-docker-exec — read-only commands inside a container, prompt-free.
+#
+# Validates one command against a per-command allowlist (argument-aware:
+# find -exec, sed -i, tail -f, mount with arguments are all refused), then
+# runs it via `docker exec`. Default: DENY.
+#
+# usage: readonly-docker-exec <container> <read-command> [args...]
+set -eu
+
+die() {
+  echo "readonly-docker-exec: $*" >&2
+  exit 2
+}
+
+[ "$#" -ge 2 ] || die "usage: readonly-docker-exec <container> <read-command> [args...]"
+
+container="$1"
+shift
+
+case "$container" in
+  ""|*[!A-Za-z0-9_.-]*) die "invalid container name: $container" ;;
+esac
+
+cmd="$1"
+
+for arg in "$@"; do
+  case "$arg" in
+    *';'*|*'&&'*|*'||'*|*'|'*|*'>'*|*'<'*|*'`'*|*'$('*|*'\'*|*'
+'*)
+      die "shell metacharacters are not allowed: $arg"
+      ;;
+  esac
+
+  case "$arg" in
+    *.env*|*/.env*|*secret*|*secrets*|*id_ed25519*|*id_rsa*|*_key*|*_token*|*token*)
+      die "sensitive-looking paths or tokens are not allowed: $arg"
+      ;;
+  esac
+done
+
+case "$cmd" in
+  cat|date|df|du|file|free|grep|head|hostname|id|ls|lsblk|lscpu|lsof|mount|nl|nproc|pdfinfo|pdfstrings|pgrep|ps|pwd|readlink|realpath|rg|sha256sum|stat|strings|tail|tree|uname|uptime|wc|whoami)
+    ;;
+  find)
+    for arg in "$@"; do
+      case "$arg" in
+        -delete|-exec|-execdir|-ok|-okdir|-fls|-fprint|-fprint0|-fprintf)
+          die "mutating find option is not allowed: $arg"
+          ;;
+      esac
+    done
+    ;;
+  sed)
+    has_n=0
+    first=1
+    for arg in "$@"; do
+      if [ "$first" -eq 1 ]; then first=0; continue; fi
+      case "$arg" in
+        -*)
+          case "$arg" in *i*) die "sed: in-place/write flag is not allowed: $arg" ;; esac
+          case "$arg" in -n) has_n=1 ;; *-n) has_n=1 ;; esac
+          ;;
+        *)
+          # first non-flag argument is the program: GNU sed's e/w commands
+          # execute or write from within the program (sed -n '1e id' runs id).
+          # Refuse address+e/w and command-leading e/w; /.../p and s///p stay fine.
+          case "$arg" in
+            *[0-9][EeWw][[:space:]]*|*[0-9][EeWw]|*/[EeWw][[:space:]]*|*/[EeWw]|[EeWw][[:space:]]*|[EeWw])
+              die "sed program contains an e/w command (executes or writes): $arg" ;;
+          esac
+          break
+          ;;
+      esac
+    done
+    [ "$has_n" -eq 1 ] || die "sed requires the read-only -n form"
+    ;;
+  *)
+    die "command is not in the read-only allowlist: $cmd"
+    ;;
+esac
+
+case "$cmd" in
+  mount)
+    [ "$#" -eq 1 ] || die "mount arguments are not allowed"
+    ;;
+  tail)
+    for arg in "$@"; do
+      case "$arg" in
+        -f|--follow|--follow=*) die "tail follow mode is not allowed" ;;
+      esac
+    done
+    ;;
+  esac
+
+exec docker exec "$container" "$@"

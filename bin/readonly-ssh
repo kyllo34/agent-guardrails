@@ -1,0 +1,513 @@
+#!/bin/sh
+# readonly-ssh — the read-only SSH tier.
+#
+# Validates one remote command against a per-command allowlist before it ever
+# reaches the network, then runs it with BatchMode. Default: DENY. The
+# allowlists are argument-aware: every known way a "read-only" tool can write
+# or execute (find -exec, git --ext-diff, journalctl --vacuum, tail -f,
+# schtasks /Create, ...) is individually refused.
+#
+# Usage: readonly-ssh <host> <command> [arg ...]
+#        (pass arguments separately; do not quote the whole command)
+#
+# Environment:
+#   AGENT_SSH_HOSTS         whitespace-separated managed host aliases
+#                           (unset/empty => every host is denied)
+#   AGENT_SSH_WINDOWS_HOSTS host aliases whose remote shell is cmd.exe;
+#                           these get the fixed Windows-binary lane below
+#   AGENT_SSH_SUDO_RO_PATH  OPTIONAL: a fixed, root-owned, read-only wrapper
+#                           path on the remote host that `sudo -n` may run.
+#                           Unset => every sudo invocation is denied.
+#   AGENT_SSH_CONFIG        optional -F ssh_config path
+#
+# A note on sh -c: piped remote reads are allowed only through `sh -c '<one
+# bare pipeline>'` restricted to a narrow head list with metacharacter-free
+# arguments. Richer pipelines should call the wrapper per command and filter
+# locally — the error messages say exactly that, so the failure teaches the
+# correct form instead of prompting for it.
+
+set -eu
+
+die() {
+  echo "readonly-ssh: $*" >&2
+  exit 2
+}
+
+[ "$#" -ge 2 ] || die "usage: readonly-ssh <host> <read-command> [arg ...]"
+
+host="$1"
+shift
+
+[ -n "${AGENT_SSH_HOSTS:-}" ] || die "AGENT_SSH_HOSTS is not set; refusing all hosts"
+host_ok=0
+for h in $AGENT_SSH_HOSTS; do
+  [ "$host" = "$h" ] && host_ok=1
+done
+[ "$host_ok" = 1 ] || die "host is not allowlisted: $host"
+
+case "$1" in
+  *[[:space:]]*)
+    die "pass the remote command and its arguments separately; do not quote the whole command (example: readonly-ssh $host ls /home)"
+    ;;
+esac
+
+cmd="$1"
+
+validate_docker() {
+  docker_sub="${2:-}"
+
+  case "$docker_sub" in
+    info|inspect|logs|ps|version|images)
+      ;;
+    stats)
+      docker_no_stream=false
+      for docker_arg in "$@"; do
+        [ "$docker_arg" = "--no-stream" ] && docker_no_stream=true
+      done
+      [ "$docker_no_stream" = true ] || die "docker stats requires --no-stream"
+      ;;
+    container)
+      docker_nested="${3:-}"
+      case "$docker_nested" in
+        diff|logs|ls|port|top) ;;
+        stats)
+          docker_no_stream=false
+          for docker_arg in "$@"; do
+            [ "$docker_arg" = "--no-stream" ] && docker_no_stream=true
+          done
+          [ "$docker_no_stream" = true ] || die "docker container stats requires --no-stream" ;;
+        *) die "docker container $docker_nested is not in the read-only allowlist" ;;
+      esac
+      ;;
+    image)
+      docker_nested="${3:-}"
+      case "$docker_nested" in
+        ls) ;;
+        *) die "docker image $docker_nested is not in the read-only allowlist" ;;
+      esac
+      ;;
+    network|volume)
+      docker_nested="${3:-}"
+      case "$docker_nested" in
+        inspect|ls) ;;
+        *) die "docker $docker_sub $docker_nested is not in the read-only allowlist" ;;
+      esac
+      ;;
+    system)
+      docker_nested="${3:-}"
+      case "$docker_nested" in
+        df|info) ;;
+        *) die "docker system $docker_nested is not in the read-only allowlist" ;;
+      esac
+      ;;
+    compose)
+      shift 2
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --ansi|--env-file|-f|--file|--parallel|--profile|--progress|--project-directory|-p|--project-name)
+            [ "$#" -ge 2 ] || die "docker compose option requires a value: $1"
+            shift 2
+            ;;
+          --ansi=*|--env-file=*|--file=*|--parallel=*|--profile=*|--progress=*|--project-directory=*|--project-name=*)
+            shift
+            ;;
+          --all-resources|--compatibility|--dry-run)
+            shift
+            ;;
+          images|logs|ls|ps|top|version)
+            docker_nested="$1"
+            shift
+            return
+            ;;
+          *)
+            die "docker compose command or option is not in the read-only allowlist: $1"
+            ;;
+        esac
+      done
+      die "docker compose requires a read-only subcommand"
+      ;;
+    *)
+      die "docker $docker_sub is not in the read-only allowlist"
+      ;;
+    esac
+}
+
+validate_curl() {
+  shift
+  curl_url=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -s|-S|-f|--silent|--fail|--show-error) shift ;;
+      -m|--max-time)
+        [ "$#" -ge 2 ] || die "curl $1 requires a numeric value"
+        case "$2" in ''|*[!0-9]*) die "curl $1 value must be numeric" ;; esac
+        shift 2
+        ;;
+      --max-time=*) shift ;;
+      http://127.0.0.1:*|http://localhost:*)
+        curl_url="$1"
+        shift
+        ;;
+      *) die "curl argument is not in the read-only allowlist: $1" ;;
+    esac
+  done
+  [ -n "$curl_url" ] || die "curl requires a URL (http://127.0.0.1:PORT or http://localhost:PORT)"
+}
+
+validate_nvidia_smi() {
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h|-L|-q|-x|--help|--query|topo|-m|-p2p|r|w|rw) shift ;;
+      -i|--id)
+        [ "$#" -ge 2 ] || die "nvidia-smi $1 requires a value"
+        shift 2
+        ;;
+      -l|--loop)
+        [ "$#" -ge 2 ] || die "nvidia-smi $1 requires a value"
+        case "$2" in ''|*[!0-9]*) die "nvidia-smi $1 value must be numeric" ;; esac
+        shift 2
+        ;;
+      --format=*|--query-*) shift ;;
+      *) die "nvidia-smi argument is not in the read-only allowlist: $1" ;;
+    esac
+  done
+}
+
+sh_c_mode=false
+if [ "$cmd" = sh ] && [ "${2:-}" = -c ]; then
+  sh_c_mode=true
+fi
+
+if [ "$sh_c_mode" = false ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      *';'*|*'&&'*|*'||'*|*'|'*|*'>'*|*'<'*|*'`'*|*'$'*|*'\'*|*'
+'*)
+        die "shell metacharacters are not allowed: $arg"
+        ;;
+    esac
+  done
+fi
+
+for arg in "$@"; do
+  case "$arg" in
+    *.env*|*/.env*|*secret*|*secrets*|*id_ed25519*|*id_rsa*|*_key*|*_token*|*token*)
+      die "sensitive-looking paths or tokens are not allowed: $arg"
+      ;;
+  esac
+done
+
+# git -C <dir> <subcommand>: normalize so $2 is the subcommand; remember the dir
+git_c=""
+git_c_args=""
+if [ "$cmd" = git ] && [ "${2:-}" = -C ]; then
+  git_c="${3:-}"
+  [ -n "$git_c" ] || die "git -C requires a directory argument"
+  case "$git_c" in
+    *[[:space:]]*) die "git -C directory must not contain whitespace" ;;
+  esac
+  [ -n "${4:-}" ] || die "git -C requires a subcommand after the directory"
+  git_c_args="-C $git_c"
+  shift 3
+  set -- git "$@"
+fi
+
+# Windows-side lane: the remote shell is cmd.exe, so only fixed native
+# binaries run here; PowerShell and any other interpreter stays on the
+# approval-gated lane. Argument validation below blocks every mutating form
+# (schtasks /Create etc). Hosts in AGENT_SSH_WINDOWS_HOSTS get this lane.
+windows_cmd=false
+windows_host=false
+for h in ${AGENT_SSH_WINDOWS_HOSTS:-}; do
+  [ "$host" = "$h" ] && windows_host=true
+done
+if [ "$windows_host" = true ]; then
+  case "$cmd" in
+    quser.exe)
+      [ "$#" -eq 1 ] || die "quser.exe accepts no arguments in the read-only lane"
+      windows_cmd=true
+      ;;
+    tasklist.exe)
+      windows_cmd=true
+      ;;
+    type.exe)
+      [ "$#" -ge 2 ] || die "type.exe requires a file argument"
+      windows_cmd=true
+      ;;
+    nvidia-smi.exe)
+      validate_nvidia_smi "$@"
+      windows_cmd=true
+      ;;
+    schtasks.exe)
+      case "${2:-}" in
+        /[Qq]uery) ;;
+        *) die "schtasks.exe allows only /Query in the read-only lane" ;;
+      esac
+      sch_first=1
+      sch_expect=""
+      for sch_arg in "$@"; do
+        if [ "$sch_first" = 1 ]; then
+          sch_first=0
+          continue
+        fi
+        if [ -n "$sch_expect" ]; then
+          if [ "$sch_expect" = fo ]; then
+            case "$sch_arg" in
+              [Cc][Ss][Vv]|[Ll][Ii][Ss][Tt]|[Tt][Aa][Bb][Ll][Ee]) ;;
+              *) die "schtasks /fo value is not a read-only format: $sch_arg" ;;
+            esac
+          fi
+          sch_expect=""
+          continue
+        fi
+        case "$sch_arg" in
+          '/?'|-h) ;;
+          /[Qq]uery|[Vv]|[Oo][Hh]) ;;
+          /[Ff][Oo]) sch_expect=fo ;;
+          /[Tt][Nn]) sch_expect=tn ;;
+          *) die "schtasks.exe argument is not in the read-only allowlist: $sch_arg" ;;
+        esac
+      done
+      [ -z "$sch_expect" ] || die "schtasks argument is missing its value"
+      windows_cmd=true
+      ;;
+  esac
+fi
+
+if [ "$windows_cmd" = false ]; then
+case "$cmd" in
+  cat|date|df|du|echo|file|free|grep|head|hostname|id|ls|lsblk|lscpu|lsof|mount|nl|pgrep|ps|pwd|readlink|realpath|rg|sha256sum|ss|stat|strings|tail|tree|uname|uptime|wc|whoami)
+    ;;
+  find)
+    for arg in "$@"; do
+      case "$arg" in
+        -delete|-exec|-execdir|-ok|-okdir|-fls|-fprint|-fprint0|-fprintf)
+          die "mutating find option is not allowed: $arg"
+          ;;
+      esac
+    done
+    ;;
+  docker)
+    validate_docker "$@"
+    ;;
+  git)
+    case "${2:-}" in
+      diff|log|show|rev-parse)
+        for arg in "$@"; do
+          case "$arg" in
+            --output|--output=*|--ext-diff|--textconv|--exec|--exec=*|-c|--config-env|--config-env=*)
+              die "unsafe Git inspection option is not allowed: $arg"
+              ;;
+          esac
+        done
+        ;;
+      status)
+        ;;
+      ls-tree)
+        ;;
+      grep)
+        for arg in "$@"; do
+          case "$arg" in
+            -p|--open-files-in-pager|--open-files-in-pager=*|--recurse-submodules*)
+              die "git grep argument can spawn processes: $arg"
+              ;;
+          esac
+        done
+        ;;
+      branch)
+        git_arg_index=0
+        for arg in "$@"; do
+          git_arg_index=$((git_arg_index + 1))
+          [ "$git_arg_index" -le 2 ] && continue
+          case "$arg" in
+            --all|--list|--show-current|-a|-v|-vv) ;;
+            *) die "git branch argument is not read-only: $arg" ;;
+          esac
+        done
+        ;;
+      fetch)
+        [ "$#" -eq 2 ] || die "only bare 'git fetch' is allowed"
+        ;;
+      remote)
+        case "$#:${3:-}" in
+          2:|3:-v) ;;
+          *) die "only 'git remote' and 'git remote -v' are allowed" ;;
+        esac
+        ;;
+      tag)
+        git_arg_index=0
+        for arg in "$@"; do
+          git_arg_index=$((git_arg_index + 1))
+          [ "$git_arg_index" -le 2 ] && continue
+          case "$arg" in
+            --list|-l) ;;
+            *) die "git tag argument is not read-only: $arg" ;;
+          esac
+        done
+        ;;
+      *) die "git ${2:-} is not in the read-only allowlist" ;;
+    esac
+    ;;
+  sh)
+    [ "${2:-}" = -c ] || die "only 'sh -c <script>' is allowed"
+    script="${3:-}"
+    [ -n "$script" ] || die "sh -c requires a script argument"
+    [ -z "${4:-}" ] || die "sh -c takes exactly one script argument"
+    seg_start=1
+    cur_cmd=""
+    prev_tok=""
+    for tok in $script; do
+      t="$tok"
+      sep=0
+      while :; do
+        case "$t" in
+          *";") t="${t%;}"; sep=1 ;;
+          *"&") t="${t%&}"; sep=1 ;;
+          *"|") t="${t%|}"; sep=1 ;;
+          *) break ;;
+        esac
+      done
+      if [ "$seg_start" = 1 ]; then
+        case "$t" in
+          echo|cat|ls|head|tail|stat|wc|date|hostname|uname|whoami|id|pwd|readlink|realpath|du|df|file|free|lscpu|lsblk|mount|pgrep|ps|uptime|tree|strings|nl|grep|rg|sha256sum)
+            seg_start=0
+            cur_cmd="$t"
+            ;;
+          docker|journalctl|systemctl|git|curl|ss|nvidia-smi|find|lsof)
+            die "sh -c: '$t' isn't in the narrow sh-c list. Use the DIRECT form (no sh -c, no pipe) and filter/sort the wrapper output locally: readonly-ssh <host> $t <args>" ;;
+          *) die "sh -c: command not in read-only allowlist: $t" ;;
+        esac
+      else
+        case "$t" in
+          *[!-A-Za-z0-9._/=:@,]*) die "sh -c: argument '$t' uses characters sh -c rejects (globs/quotes). Run the single bare command in the DIRECT form and filter locally: readonly-ssh <host> <cmd> <arg>" ;;
+        esac
+        if [ "$cur_cmd" = tail ]; then
+          case "$t" in
+            -f|--follow|--follow=*) die "sh -c: tail follow mode is not allowed" ;;
+          esac
+        fi
+      fi
+      [ "$sep" = 1 ] && seg_start=1
+    done
+    ;;
+  journalctl)
+    for arg in "$@"; do
+      case "$arg" in
+        --flush|--relinquish-var|--rotate|--sync|--vacuum-*)
+          die "mutating journalctl option is not allowed: $arg"
+          ;;
+      esac
+    done
+    ;;
+  systemctl)
+    case "${2:-}" in
+      is-active|is-enabled|is-failed|list-dependencies|list-jobs|list-sockets|list-timers|list-unit-files|list-units|show|status) ;;
+      *) die "systemctl ${2:-} is not in the read-only allowlist" ;;
+    esac
+    ;;
+  curl)
+    validate_curl "$@"
+    ;;
+  nvidia-smi)
+    validate_nvidia_smi "$@"
+    ;;
+  the local model router)
+    [ "$#" -eq 2 ] || die "the local model router accepts only --version or --help"
+    case "$2" in
+      --version|--help) ;;
+      *) die "the local model router $2 is not in the read-only allowlist" ;;
+    esac
+    ;;
+  sudo)
+    # Allow ONLY a fixed, root-owned, read-only wrapper on the remote host via
+    # non-interactive sudo, and only when explicitly configured. The remote
+    # wrapper enforces the real read-only + path allowlist; this branch only
+    # blocks arbitrary `sudo` use from the prompt-free channel. With
+    # AGENT_SSH_SUDO_RO_PATH unset (the default), every sudo call is denied.
+    [ -n "${AGENT_SSH_SUDO_RO_PATH:-}" ] || die "sudo is not allowed (AGENT_SSH_SUDO_RO_PATH is not set)"
+    [ "${2:-}" = -n ] || die "sudo requires -n (non-interactive)"
+    [ "${3:-}" = "$AGENT_SSH_SUDO_RO_PATH" ] || die "sudo may run only $AGENT_SSH_SUDO_RO_PATH"
+    ;;
+  *)
+    die "command is not in the read-only allowlist: $cmd"
+    ;;
+esac
+fi
+
+case "$cmd" in
+  mount)
+    [ "$#" -eq 1 ] || die "mount arguments are not allowed"
+    ;;
+  tail)
+    for arg in "$@"; do
+      case "$arg" in
+        -f|--follow|--follow=*) die "tail follow mode is not allowed" ;;
+      esac
+    done
+    ;;
+esac
+
+if [ "$cmd" = git ]; then
+  git_subcommand="${2:-}"
+  shift 2
+  case "$git_subcommand" in
+    diff|log|show)
+      set -- env GIT_OPTIONAL_LOCKS=0 git --no-pager ${git_c_args} \
+        -c core.hooksPath=/dev/null \
+        -c core.fsmonitor=false \
+        -c diff.external= \
+        "$git_subcommand" --no-ext-diff --no-textconv "$@"
+      ;;
+    *)
+      set -- env GIT_OPTIONAL_LOCKS=0 git --no-pager ${git_c_args} \
+        -c core.hooksPath=/dev/null \
+        -c core.fsmonitor=false \
+        -c diff.external= \
+        "$git_subcommand" "$@"
+      ;;
+  esac
+fi
+
+# Join the validated arguments into one remote command line. SSH joins its
+# argv with plain spaces and the remote login shell (fish/bash/zsh) re-splits
+# them, silently destroying quoted arguments. Quote any argument the remote
+# shell would split; safe words (paths, globs, flags) stay bare so remote
+# glob expansion keeps working. Embedded single quotes become '\''.
+remote_cmd=""
+q="'"
+bs="\\"
+litq="$q$bs$q$q"
+for arg in "$@"; do
+  case "$arg" in
+    '')
+      remote_cmd="$remote_cmd ''"
+      ;;
+    *[!A-Za-z0-9._/=:@,*?+~-]*)
+      esc=""
+      rest="$arg"
+      while [ -n "$rest" ]; do
+        case "$rest" in
+          *"$q"*)
+            esc="$esc${rest%%"$q"*}$litq"
+            rest="${rest#*"$q"}"
+            ;;
+          *)
+            esc="$esc$rest"
+            rest=""
+            ;;
+        esac
+      done
+      remote_cmd="$remote_cmd '$esc'"
+      ;;
+    *)
+      remote_cmd="$remote_cmd $arg"
+      ;;
+  esac
+done
+
+if [ -n "${AGENT_SSH_CONFIG:-}" ]; then
+  exec /usr/bin/ssh -F "$AGENT_SSH_CONFIG" -o BatchMode=yes "$host" "$remote_cmd"
+else
+  exec /usr/bin/ssh -o BatchMode=yes "$host" "$remote_cmd"
+fi

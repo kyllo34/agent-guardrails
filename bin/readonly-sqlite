@@ -1,0 +1,105 @@
+#!/bin/sh
+# readonly-sqlite: run a single read-only SQL statement against a SQLite
+# database under a configured data root.
+#
+# usage: readonly-sqlite <db-path> <sql>
+#
+# Environment:
+#   READONLY_SQLITE_ROOTS    colon-separated allowed data roots
+#                            (unset/empty => every path is denied)
+#   READONLY_SQLITE_BLOCKED  whitespace-separated path substrings that are
+#                            never readable (sensitive services), e.g.
+#                            "billing auth userdb"
+#
+# Guards:
+#   - path must be under an allowed root (no traversal, no blocked services)
+#   - connection opened read-only (URI mode=ro) plus PRAGMA query_only=ON
+#   - single statement only; must be SELECT / WITH / PRAGMA / EXPLAIN
+#   - ATTACH is rejected (no second database handle)
+#
+# Output: TSV with a header row. Exit 2 on any guard violation.
+
+set -eu
+
+die() {
+  echo "readonly-sqlite: $*" >&2
+  exit 2
+}
+
+[ "$#" -eq 2 ] || die "usage: readonly-sqlite <db-path> <sql>"
+
+dbpath="$1"
+sql="$2"
+
+[ -n "${READONLY_SQLITE_ROOTS:-}" ] || die "READONLY_SQLITE_ROOTS is not set; refusing all paths"
+
+root_ok=0
+rest="$READONLY_SQLITE_ROOTS"
+while [ -n "$rest" ]; do
+  r="${rest%%:*}"
+  [ "$r" != "$rest" ] && rest="${rest#*:}" || rest=""
+  [ -n "$r" ] || continue
+  case "$dbpath" in
+    "$r"/*) root_ok=1 ;;
+  esac
+done
+[ "$root_ok" = 1 ] || die "only databases under READONLY_SQLITE_ROOTS are allowed: $dbpath"
+
+case "$dbpath" in
+  *..*) die "path traversal is not allowed: $dbpath" ;;
+esac
+
+lower=$(printf '%s' "$dbpath" | tr 'A-Z' 'a-z')
+for blocked in ${READONLY_SQLITE_BLOCKED:-}; do
+  case "$lower" in
+    *"$blocked"*) die "sensitive service database is not allowed: $dbpath" ;;
+  esac
+done
+
+case "$sql" in
+  *';'*|*'`'*|*'
+'*) die "shell or statement separators are not allowed in sql: $sql" ;;
+esac
+
+PYBIN=""
+for candidate in python3 /usr/bin/python3; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    PYBIN="$candidate"
+    break
+  fi
+done
+[ -n "$PYBIN" ] || die "python3 not found"
+
+exec "$PYBIN" - "$dbpath" "$sql" <<'PYEOF'
+import sqlite3
+import sys
+
+dbpath, sql = sys.argv[1], sys.argv[2]
+norm = " ".join(sql.split())
+low = norm.lower()
+
+if not (
+    low.startswith("select ")
+    or low.startswith("select(")
+    or low.startswith("with ")
+    or low.startswith("pragma ")
+    or low.startswith("explain ")
+):
+    sys.stderr.write(
+        "readonly-sqlite: only a single SELECT / WITH / PRAGMA / EXPLAIN statement is allowed\n"
+    )
+    sys.exit(2)
+
+if "attach" in low:
+    sys.stderr.write("readonly-sqlite: ATTACH is not allowed\n")
+    sys.exit(2)
+
+conn = sqlite3.connect(f"file:{dbpath}?mode=ro", uri=True)
+conn.execute("PRAGMA query_only = ON")
+cur = conn.execute(norm)
+cols = [c[0] for c in cur.description]
+out = sys.stdout
+out.write("\t".join(cols) + "\n")
+for row in cur:
+    out.write("\t".join("" if v is None else str(v) for v in row) + "\n")
+PYEOF
